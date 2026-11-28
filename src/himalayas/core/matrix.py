@@ -19,13 +19,14 @@ class Matrix:
         Initializes the Matrix instance.
 
         Args:
-            df (pd.DataFrame): Input data with labeled rows.
+            df (pd.DataFrame): Finite numeric input data with labeled rows.
 
         Kwargs:
             axis (str): Row/column orientation of labels. Defaults to "rows".
 
         Raises:
-            ValueError: If the matrix labels are not unique.
+            ValueError: If the matrix is empty, labels are not unique, or values are non-numeric
+                or nonfinite.
         """
         # Defensive copy: Matrix contents are treated as immutable downstream.
         self.df = df.copy()
@@ -49,3 +50,7 @@ class Matrix:
             raise ValueError("Matrix labels must be unique")
         if not np.issubdtype(self.df.values.dtype, np.number):
             raise ValueError("Matrix values must be numeric")
+        if not np.isfinite(self.values).all():
+            raise ValueError(
+                "Matrix values must be finite. Handle missing or infinite values before creating Matrix."
+            )
