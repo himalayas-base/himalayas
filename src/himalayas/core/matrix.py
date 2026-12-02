@@ -5,6 +5,8 @@ himalayas/core/matrix
 
 from __future__ import annotations
 
+from typing import Optional
+
 import numpy as np
 import pandas as pd
 
@@ -33,6 +35,8 @@ class Matrix:
         self.values = self.df.values
         self.labels = self.df.index.to_numpy(dtype=object)
         self.axis = axis
+        # Only Results-created subsets carry an inherited enrichment universe.
+        self._background_labels: Optional[np.ndarray] = None
 
         self._validate()
 

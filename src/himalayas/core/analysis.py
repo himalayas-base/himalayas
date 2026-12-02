@@ -149,7 +149,9 @@ class Analysis:
             background (Optional[Matrix]): Background matrix defining enrichment universe.
                 Annotation size limits are reapplied to source term memberships in this
                 universe, allowing locally excluded terms to qualify in a larger background.
-                Defaults to None, which uses the current matrix as the universe.
+                None inherits the effective background of a Results-created subset when
+                available, otherwise uses the current matrix. Pass `background=self.matrix`
+                to explicitly select the local universe. Defaults to None.
 
         Returns:
             Analysis: The Analysis instance (for method chaining).
@@ -216,6 +218,7 @@ class Analysis:
             clusters=self.clusters,
             layout=self.layout,
             parent=self.results.parent,
+            background_labels=self.results._background_labels,
         )
         self.results = self.results.with_effect_sizes().with_qvalues(method=fdr_scope)
 

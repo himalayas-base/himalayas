@@ -3,6 +3,9 @@ tests/test_enrichment
 ~~~~~~~~~~~~~~~~~~~~~
 """
 
+import gc
+import weakref
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -180,11 +183,285 @@ def test_subset_rebind_respects_global_and_local_universe_counts():
     assert float(subset_row["pval"]) == pytest.approx(float(parent_row["pval"]))
     assert float(subset_row["qval"]) == pytest.approx(float(parent_row["qval"]))
     subset_local = (
-        Analysis(subset_matrix, subset_annotations).cluster(linkage_threshold=10.0).enrich()
+        Analysis(subset_matrix, subset_annotations)
+        .cluster(linkage_threshold=10.0)
+        .enrich(background=subset_matrix)
     )
     subset_local_row = subset_local.results.df[subset_local.results.df["term"] == "termX"].iloc[0]
     assert int(subset_local_row["K"]) == 2
     assert int(subset_local_row["N"]) == 4
+
+
+@pytest.fixture
+def zoom_inputs():
+    """
+    Provides two parent clusters, source memberships and a larger custom universe.
+    """
+    matrix = Matrix(
+        pd.DataFrame({"x": [0.0, 0.1, 1.0, 1.1, 10.0, 10.1, 11.0, 11.1]}, index=list("abcdefgh"))
+    )
+    annotations = Annotations({"X": list("abefij"), "Y": list("cdkl")}, matrix)
+    background = Matrix(pd.DataFrame({"x": range(12)}, index=list("abcdefghijkl")))
+    return matrix, annotations, background
+
+
+@pytest.mark.api
+@pytest.mark.parametrize("custom", [False, True])
+@pytest.mark.parametrize("explicit_none", [False, True])
+def test_zoom_inherits_background_counts_and_pvalues(zoom_inputs, custom, explicit_none):
+    """
+    Ensures omitted/None backgrounds inherit the effective universe through nested zooms.
+    """
+    matrix, annotations, background = zoom_inputs
+    parent = (
+        Analysis(matrix, annotations)
+        .cluster(linkage_threshold=3.0)
+        .enrich(background=background if custom else None)
+        .finalize()
+        .results
+    )
+    view = parent.subset(parent.clusters.label_to_cluster["a"])
+    N, K = (12, 6) if custom else (8, 4)
+    for threshold, n in [(100.0, 4), (0.5, 2)]:
+        rebound = annotations.rebind(view.matrix)
+        analysis = Analysis(view.matrix, rebound).cluster(linkage_threshold=threshold)
+        results = (analysis.enrich(background=None) if explicit_none else analysis.enrich()).results
+        row = results.df[results.df["term"] == "X"].iloc[0]
+        assert (row["N"], row["K"], row["k"], row["n"]) == (N, K, 2, n)
+        assert row["pval"] == pytest.approx(hypergeom.sf(1, N, K, n))
+    inner = results.subset(results.clusters.label_to_cluster["a"])
+    nested = (
+        Analysis(inner.matrix, rebound.rebind(inner.matrix))
+        .cluster(linkage_threshold=100.0)
+        .enrich()
+        .results
+    )
+    row = nested.df[nested.df["term"] == "X"].iloc[0]
+    assert (row["N"], row["K"], row["k"], row["n"]) == (N, K, 2, 2)
+    assert row["pval"] == pytest.approx(hypergeom.sf(1, N, K, 2))
+
+
+@pytest.mark.api
+def test_zoom_overrides_and_shared_matrix_independence(zoom_inputs):
+    """
+    Ensures explicit universes override inheritance without affecting other analyses.
+    """
+    matrix, annotations, background = zoom_inputs
+    parent = (
+        Analysis(matrix, annotations)
+        .cluster(linkage_threshold=3.0)
+        .enrich(background=background)
+        .results
+    )
+    local_parent = Analysis(matrix, annotations).cluster(linkage_threshold=3.0).enrich().results
+    assert local_parent.df["N"].eq(8).all()
+    view = parent.subset(parent.clusters.label_to_cluster["a"])
+    rebound = annotations.rebind(view.matrix)
+    for override, N, K in [(view.matrix, 4, 2), (matrix, 8, 4), (background, 12, 6), (None, 12, 6)]:
+        analysis = Analysis(view.matrix, rebound).cluster(linkage_threshold=100.0)
+        results = analysis.enrich(background=override).results
+        row = results.df[results.df["term"] == "X"].iloc[0]
+        assert (row["N"], row["K"], row["k"], row["n"]) == (N, K, 2, 4)
+        assert row["pval"] == pytest.approx(hypergeom.sf(1, N, K, 4))
+        # A subsequent zoom inherits this analysis's override, not the matrix's old context.
+        child = results.subset(results.clusters.label_to_cluster["a"])
+        rerun = (
+            Analysis(child.matrix, rebound.rebind(child.matrix))
+            .cluster(linkage_threshold=100.0)
+            .enrich()
+            .results
+        )
+        pd.testing.assert_frame_equal(rerun.df, results.df)
+    bad_background = Matrix(matrix.df.loc[list("ac")])
+    with pytest.raises(ValueError, match="must contain all labels"):
+        Analysis(view.matrix, rebound).cluster().enrich(background=bad_background)
+    assert matrix.labels.tolist() == list("abcdefgh")
+    assert background.labels.tolist() == list("abcdefghijkl")
+
+
+@pytest.mark.api
+def test_union_zoom_and_manual_slice_backgrounds(zoom_inputs):
+    """
+    Ensures union subsets inherit custom backgrounds while manual Matrix copies remain local.
+    """
+    matrix, annotations, background = zoom_inputs
+    parent = (
+        Analysis(matrix, annotations)
+        .cluster(linkage_threshold=3.0)
+        .enrich(background=background)
+        .results
+    )
+    union = parent.subset_clusters(parent.clusters.unique_clusters).matrix
+    result = (
+        Analysis(union, annotations.rebind(union)).cluster(linkage_threshold=100.0).enrich().results
+    )
+    row = result.df[result.df["term"] == "X"].iloc[0]
+    assert (row["N"], row["K"], row["k"], row["n"]) == (12, 6, 4, 8)
+    assert row["pval"] == pytest.approx(hypergeom.sf(3, 12, 6, 8))
+    view = parent.subset(parent.clusters.label_to_cluster["a"])
+    for manual in [Matrix(view.matrix.df), Matrix(matrix.df.loc[list("abcd")])]:
+        result = (
+            Analysis(manual, annotations.rebind(manual))
+            .cluster(linkage_threshold=100.0)
+            .enrich()
+            .results
+        )
+        row = result.df[result.df["term"] == "X"].iloc[0]
+        assert (row["N"], row["K"], row["k"], row["n"]) == (4, 2, 2, 4)
+        assert row["pval"] == pytest.approx(hypergeom.sf(1, 4, 2, 4))
+
+
+@pytest.mark.api
+@pytest.mark.parametrize(
+    "transform",
+    [
+        "raw",
+        "filter",
+        "empty_filter",
+        "redundancy",
+        "effects",
+        "q_global",
+        "q_per_cluster",
+        "finalize",
+    ],
+)
+def test_zoom_background_survives_results_transformations(zoom_inputs, transform):
+    """
+    Ensures result transformations preserve the effective custom universe for subsetting.
+    """
+    matrix, annotations, background = zoom_inputs
+    analysis = (
+        Analysis(matrix, annotations).cluster(linkage_threshold=3.0).enrich(background=background)
+    )
+    result = analysis.results
+    if transform == "filter":
+        result = result.filter("k >= 1")
+    elif transform == "empty_filter":
+        result = result.filter("k < 0")
+    elif transform == "redundancy":
+        result = result.drop_redundant(annotations)
+    elif transform == "effects":
+        result = result.with_effect_sizes()
+    elif transform.startswith("q_"):
+        result = result.with_qvalues(method=transform[2:])
+    elif transform == "finalize":
+        result = analysis.finalize().results
+    view = result.subset(result.clusters.label_to_cluster["a"])
+    zoom = (
+        Analysis(view.matrix, annotations.rebind(view.matrix))
+        .cluster(linkage_threshold=100.0)
+        .enrich()
+        .results
+    )
+    row = zoom.df[zoom.df["term"] == "X"].iloc[0]
+    assert (row["N"], row["K"], row["k"], row["n"]) == (12, 6, 2, 4)
+    assert row["pval"] == pytest.approx(hypergeom.sf(1, 12, 6, 4))
+
+
+@pytest.mark.api
+@pytest.mark.parametrize("min_overlap", [3, 100])
+def test_empty_enrichment_keeps_background_for_zoom(zoom_inputs, min_overlap):
+    """
+    Ensures both empty enrichment return paths preserve the universe through finalize.
+    """
+    matrix, annotations, background = zoom_inputs
+    parent = (
+        Analysis(matrix, annotations)
+        .cluster(linkage_threshold=3.0)
+        .enrich(background=background, min_overlap=min_overlap)
+        .finalize()
+        .results
+    )
+    assert parent.df.empty
+    view = parent.subset(parent.clusters.label_to_cluster["a"])
+    result = (
+        Analysis(view.matrix, annotations.rebind(view.matrix))
+        .cluster(linkage_threshold=100.0)
+        .enrich()
+        .results
+    )
+    assert result.df["N"].eq(12).all()
+    assert not result.df.empty
+
+
+@pytest.mark.api
+def test_inherited_universe_resolves_source_terms_and_size_limits(zoom_inputs):
+    """
+    Ensures inherited and explicit universes apply identical source-term size filtering.
+    """
+    matrix, annotations, _ = zoom_inputs
+    parent = Analysis(matrix, annotations).cluster(linkage_threshold=3.0).enrich().results
+    view = parent.subset(parent.clusters.label_to_cluster["a"])
+    mapping = {"kept": list("ab"), "small": ["a"], "global": list("aef"), "expanded": list("abef")}
+    local_annotations = Annotations(mapping, view.matrix, min_term_size=2, max_term_size=3)
+    analysis = Analysis(view.matrix, local_annotations).cluster(linkage_threshold=100.0)
+    inherited = analysis.enrich().results
+    explicit = analysis.enrich(background=matrix).results
+    pd.testing.assert_frame_equal(inherited.df, explicit.df)
+    assert set(inherited.df["term"]) == {"kept", "global"}
+    local = analysis.enrich(background=view.matrix).results
+    assert set(local.df["term"]) == {"kept", "expanded"}
+    # Rebind still starts from visible candidates, rather than resurrecting hidden ones.
+    rebound = local_annotations.rebind(view.matrix)
+    selected = Analysis(view.matrix, rebound).cluster(linkage_threshold=100.0).enrich().results
+    assert set(selected.df["term"]) == {"kept"}
+
+
+@pytest.mark.api
+def test_shared_zoom_background_does_not_pool_bh(zoom_inputs):
+    """
+    Ensures shared population counts do not combine independent BH correction families.
+    """
+    matrix, annotations, _ = zoom_inputs
+    parent = (
+        Analysis(matrix, annotations).cluster(linkage_threshold=3.0).enrich().finalize().results
+    )
+    cid = parent.clusters.label_to_cluster["a"]
+    view = parent.subset(cid)
+    child = (
+        Analysis(view.matrix, annotations.rebind(view.matrix))
+        .cluster(linkage_threshold=100.0)
+        .enrich()
+        .finalize()
+        .results
+    )
+    before = parent.df[(parent.df["cluster"] == cid) & (parent.df["term"] == "Y")].iloc[0]
+    after = child.df[child.df["term"] == "Y"].iloc[0]
+    assert after["pval"] == pytest.approx(before["pval"])
+    assert before["qval"] == pytest.approx(before["pval"] * 3)
+    assert after["qval"] == pytest.approx(after["pval"] * 2)
+    assert after["qval"] != before["qval"]
+
+
+@pytest.mark.api
+def test_zoom_universe_snapshot_does_not_retain_parent_results(zoom_inputs):
+    """
+    Ensures a zoom matrix retains labels without retaining a parent Results chain.
+    """
+    matrix, annotations, background = zoom_inputs
+    parent = (
+        Analysis(matrix, annotations)
+        .cluster(linkage_threshold=3.0)
+        .enrich(background=background)
+        .finalize()
+        .results
+    )
+    parent_ref = weakref.ref(parent)
+    view = parent.subset(parent.clusters.label_to_cluster["a"])
+    zoom_matrix = view.matrix
+    del parent, view
+    gc.collect()
+    assert parent_ref() is None
+    # Changing the original background's label array cannot alter the saved universe.
+    background.labels[0] = "changed"
+    result = (
+        Analysis(zoom_matrix, annotations.rebind(zoom_matrix))
+        .cluster(linkage_threshold=100.0)
+        .enrich()
+        .results
+    )
+    row = result.df[result.df["term"] == "X"].iloc[0]
+    assert (row["N"], row["K"], row["k"], row["n"]) == (12, 6, 2, 4)
 
 
 @pytest.mark.api

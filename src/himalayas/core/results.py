@@ -273,6 +273,7 @@ class Results:
         clusters: Optional[Clusters] = None,
         layout: Optional[ClusterLayout] = None,
         parent: Optional[Results] = None,
+        background_labels: Optional[np.ndarray] = None,
     ) -> None:
         """
         Initializes the Results instance.
@@ -285,12 +286,22 @@ class Results:
             clusters (Optional[Clusters]): Clusters associated with these results. Defaults to None.
             layout (Optional[ClusterLayout]): Cached layout for plotting. Defaults to None.
             parent (Optional[Results]): Parent results for provenance. Defaults to None.
+            background_labels (Optional[np.ndarray]): Effective enrichment universe labels.
+                Defaults to the matrix's inherited universe, or its own labels.
         """
         self.df = df
         self.matrix = matrix
         self.clusters = clusters
         self.parent = parent
         self._layout = layout
+        if background_labels is None and matrix is not None:
+            background_labels = matrix._background_labels
+            if background_labels is None:
+                background_labels = matrix.labels
+        # A label snapshot preserves the universe without retaining a parent analysis.
+        self._background_labels = (
+            background_labels.copy() if background_labels is not None else None
+        )
 
     def filter(self, expr, **kwargs) -> Results:
         """
@@ -312,6 +323,7 @@ class Results:
             clusters=self.clusters,
             layout=self._layout,
             parent=self,
+            background_labels=self._background_labels,
         )
 
     def drop_redundant(
@@ -371,6 +383,7 @@ class Results:
             clusters=self.clusters,
             layout=self._layout,
             parent=self,
+            background_labels=self._background_labels,
         )
 
     def _subset_from_labels(self, labels: Iterable[Hashable]) -> Results:
@@ -397,12 +410,18 @@ class Results:
             df_sub,
             axis=self.matrix.axis,
         )
+        sub_matrix._background_labels = (
+            self._background_labels.copy()
+            if self._background_labels is not None
+            else self.matrix.labels.copy()
+        )
         return Results(
             df=pd.DataFrame(),
             matrix=sub_matrix,
             clusters=None,
             layout=None,
             parent=self,
+            background_labels=self._background_labels,
         )
 
     def subset(
@@ -410,7 +429,8 @@ class Results:
         cluster: int,
     ) -> Results:
         """
-        Returns a Results object restricted to a single cluster.
+        Returns a Results object restricted to a single cluster. The subset matrix inherits
+        the effective enrichment universe for subsequent analyses.
 
         Args:
             cluster (int): Cluster id to subset.
@@ -429,7 +449,8 @@ class Results:
         clusters: Iterable[int],
     ) -> Results:
         """
-        Returns a Results object restricted to the union of one or more clusters.
+        Returns a Results object restricted to the union of one or more clusters. The subset
+        matrix inherits the effective enrichment universe for subsequent analyses.
 
         Args:
             clusters (Iterable[int]): Cluster ids to subset.
@@ -545,6 +566,7 @@ class Results:
             clusters=self.clusters,
             layout=self._layout,
             parent=self,
+            background_labels=self._background_labels,
         )
 
     def with_qvalues(self, *, method: str = "global") -> Results:
@@ -601,6 +623,7 @@ class Results:
             clusters=self.clusters,
             layout=self._layout,
             parent=self,
+            background_labels=self._background_labels,
         )
 
     def cluster_layout(self) -> ClusterLayout:

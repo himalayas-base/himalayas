@@ -62,6 +62,19 @@ Detailed installation options and fallback behavior are documented at
 - **Publication-Ready Output**: Exports configurable figures in raster or
   vector formats.
 
+## Zoom Backgrounds
+
+Matrices created by `Results.subset(...)` or `Results.subset_clusters(...)`
+inherit the source analysis's effective enrichment universe, including a
+custom background. Nested zooms retain that universe. Omitted background
+arguments and `background=None` use this inheritance; an explicit background
+overrides it. Use `background=zoom_matrix` to select the local zoom universe.
+
+This changes the previous local default for library-created subsets. Fresh
+matrices and manual DataFrame slices remain local by default. Sharing a
+background does not pool BH correction: each analysis corrects its own
+retained tested pairs at `finalize()`.
+
 ## Example Usage
 
 We applied HiMaLAYAS to a hierarchically clustered
