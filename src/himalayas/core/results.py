@@ -5,14 +5,13 @@ himalayas/core/results
 
 from __future__ import annotations
 
-import re
-from collections import Counter
 from collections.abc import Hashable
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
 
+from ._labels import _summarize_terms, _word_rarity
 from .clustering import Clusters
 from .layout import ClusterLayout
 from .matrix import Matrix
@@ -24,84 +23,6 @@ _TERM_FIELD = "term"
 _CLUSTER_FIELD = "cluster"
 _TERM_NAME_FIELD = "term_name"
 _CLUSTER_LABEL_OUTPUT_FIELDS = ["cluster", "label", "pval", "qval", "score", "n", "term", "fe"]
-
-
-def _summarize_terms(
-    words: Iterable[str],
-    weights: Optional[Iterable[float]] = None,
-    *,
-    max_words: int = 6,
-) -> str:
-    """
-    Compresses term phrases into a short representative label.
-    Uses NLTK tokenization/stopwords/lemmatization when available and falls back to regex
-    tokenization otherwise.
-
-    Args:
-        words (Iterable[str]): Term phrases.
-        weights (Optional[Iterable[float]]): Optional term weights. Defaults to None.
-
-    Kwargs:
-        max_words (int): Maximum number of tokens in the output. Defaults to 6.
-
-    Returns:
-        str: Space-separated representative label.
-
-    Raises:
-        ValueError: If weights length does not match words length.
-    """
-    # Align optional weights to terms and validate equal lengths.
-    counts = Counter()
-    words_iter = list(words)
-    if weights is None:
-        weights = [1.0] * len(words_iter)
-    else:
-        weights = list(weights)
-        if len(weights) != len(words_iter):
-            raise ValueError("weights length must match words length")
-
-    # Prefer richer NLTK normalization; fallback to regex-only tokenization.
-    try:
-        from nltk.corpus import stopwords
-        from nltk.stem import WordNetLemmatizer
-        from nltk.tokenize import word_tokenize
-
-        stop_words = set(stopwords.words("english"))
-        lemmatizer = WordNetLemmatizer()
-
-        def tokenize(text: str) -> List[str]:
-            return word_tokenize(text)
-
-        def normalize(tok: str) -> Optional[str]:
-            tok = re.sub(r"[^\w\-]", "", tok.lower())
-            if not tok or tok in stop_words:
-                return None
-            return lemmatizer.lemmatize(tok)
-
-    # Keep labeling usable even when NLTK or corpora are unavailable.
-    except (ImportError, LookupError):
-
-        def tokenize(text: str) -> List[str]:
-            return re.split(r"\s+", text)
-
-        def normalize(tok: str) -> Optional[str]:
-            tok = re.sub(r"[^\w\-]", "", tok.lower())
-            return tok or None
-
-    # Aggregate weighted token frequencies across all phrases.
-    for phrase, weight in zip(words_iter, weights):
-        for token in tokenize(str(phrase)):
-            token = normalize(token)
-            if token is None:
-                continue
-            counts[token] += weight
-
-    # Return a stable placeholder when no usable tokens remain.
-    if not counts:
-        return "N/A"
-
-    top_tokens = [tok for tok, _ in counts.most_common(max_words)]
-    return " ".join(top_tokens)
 
 
 def _cluster_size_from_rows(sub: pd.DataFrame) -> Optional[int]:
@@ -274,6 +195,7 @@ class Results:
         layout: Optional[ClusterLayout] = None,
         parent: Optional[Results] = None,
         background_labels: Optional[np.ndarray] = None,
+        annotation_terms: Optional[Iterable[str]] = None,
     ) -> None:
         """
         Initializes the Results instance.
@@ -286,6 +208,8 @@ class Results:
             clusters (Optional[Clusters]): Clusters associated with these results. Defaults to None.
             layout (Optional[ClusterLayout]): Cached layout for plotting. Defaults to None.
             parent (Optional[Results]): Parent results for provenance. Defaults to None.
+            annotation_terms (Optional[Iterable[str]]): Full filtered library for compressed-label
+                word rarity. Inherited from parent results when available. Defaults to None.
             background_labels (Optional[np.ndarray]): Effective enrichment universe labels.
                 Defaults to the matrix's inherited universe, or its own labels.
         """
@@ -294,6 +218,9 @@ class Results:
         self.clusters = clusters
         self.parent = parent
         self._layout = layout
+        if annotation_terms is None and parent is not None:
+            annotation_terms = parent._annotation_terms
+        self._annotation_terms = tuple(annotation_terms) if annotation_terms is not None else None
         if background_labels is None and matrix is not None:
             background_labels = matrix._background_labels
             if background_labels is None:
@@ -654,7 +581,10 @@ class Results:
             rank_by (str): Ranking statistic for representative terms, one of {"p", "q"}.
                 Defaults to "p".
             label_mode (str): One of {"top_term", "compressed"}. Defaults to "top_term".
-            max_words (int): Maximum words for compressed labels. Defaults to 6.
+            max_words (int): Maximum words for compressed labels. Defaults to 6. Compressed
+                labels preserve casing, omit filler words, and favor words rare in the full
+                filtered annotation library when it has at least 30 terms. Manually constructed
+                results use distinct result terms when no library context is supplied.
 
         Returns:
             pd.DataFrame: Columns ["cluster", "label", "pval", "qval", "score", "n", "term", "fe"].
@@ -677,10 +607,18 @@ class Results:
         # Resolve display label source with optional human-readable fallback.
         label_source = _TERM_NAME_FIELD if _TERM_NAME_FIELD in self.df.columns else _TERM_FIELD
 
-        # Precompute compressed-mode weights.
+        # Resolve weights and library rarity once, before grouping by cluster.
         df = self.df.copy()
+        word_rarity = None
         if label_mode == "compressed":
             df["_weight"] = -np.log10(df[score_col].clip(lower=1e-300))
+            names = df[_TERM_FIELD].astype(str)
+            if label_source != _TERM_FIELD:
+                names = df[label_source].where(df[label_source].notna(), names).astype(str)
+            term_names = dict(zip(df[_TERM_FIELD].astype(str), names))
+            terms = self._annotation_terms if self._annotation_terms is not None else term_names
+            library = list(dict.fromkeys(term_names.get(str(term), str(term)) for term in terms))
+            word_rarity = _word_rarity(library)
 
         # Build one canonical label row per cluster.
         rows = []
@@ -705,6 +643,7 @@ class Results:
                     labels,
                     sub["_weight"].tolist(),
                     max_words=max_words,
+                    word_rarity=word_rarity,
                 )
                 best_idx = _select_best_term_index(sub, score_col=score_col)
                 best_term = str(sub.loc[best_idx, _TERM_FIELD])

@@ -219,6 +219,7 @@ class Analysis:
             layout=self.layout,
             parent=self.results.parent,
             background_labels=self.results._background_labels,
+            annotation_terms=self.results._annotation_terms,
         )
         self.results = self.results.with_effect_sizes().with_qvalues(method=fdr_scope)
 

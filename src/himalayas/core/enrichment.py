@@ -237,6 +237,7 @@ def run_cluster_hypergeom(
             matrix=matrix,
             clusters=clusters,
             background_labels=bg_labels,
+            annotation_terms=term_to_labels,
         )
 
     # Encode clusters as index arrays.
@@ -293,4 +294,5 @@ def run_cluster_hypergeom(
         matrix=matrix,
         clusters=clusters,
         background_labels=bg_labels,
+        annotation_terms=term_to_labels,
     )
