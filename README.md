@@ -125,3 +125,16 @@ If you encounter issues or have suggestions for new features, please use the
 ## License
 
 This project is distributed under the [BSD 3-Clause License](LICENSE).
+
+## Compressed Cluster Labels
+
+`results.cluster_labels(label_mode="compressed")` builds short labels from enriched terms.
+Labels preserve casing, omit common linking and annotation boilerplate words, and favor words
+that are rare across the full filtered annotation library when it contains at least 30 terms.
+Selected words follow a representative term's order when rarity weighting is available.
+`max_words` limits label length. Filtering results retains the library used for word rarity;
+manually constructed results use distinct result terms unless `annotation_terms` is supplied.
+The default `label_mode="top_term"` continues to use the best-ranked term.
+
+Install `himalayas[text]` for NLTK tokenization and lemmatization. Without NLTK or its required
+corpora, compressed labels use basic tokenization and stopword removal without downloading data.
