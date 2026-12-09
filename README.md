@@ -31,6 +31,11 @@ Submitted to _Bioinformatics Advances_.
   - Advanced Quickstart: [![Launch Advanced Quickstart in Binder](https://mybinder.org/badge_logo.svg)](https://mybinder.org/v2/gh/himalayas-base/himalayas-docs/main?filepath=notebooks/quickstart_advanced.ipynb)
 - **Documentation Repository**: [github.com/himalayas-base/himalayas-docs](https://github.com/himalayas-base/himalayas-docs)
 
+## Web App
+
+Explore your data in the [HiMaLAYAS web app](https://himalayas.funcscape.org)
+without installing Python. Data are processed locally in your browser.
+
 ## Installation
 
 HiMaLAYAS is compatible with Python 3.8 or later and runs on major operating
