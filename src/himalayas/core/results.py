@@ -5,100 +5,24 @@ himalayas/core/results
 
 from __future__ import annotations
 
-import re
-from collections import Counter
 from collections.abc import Hashable
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
 
+from ._labels import _summarize_terms, _word_rarity
 from .clustering import Clusters
 from .layout import ClusterLayout
 from .matrix import Matrix
+
+if TYPE_CHECKING:
+    from .annotations import Annotations
 
 _TERM_FIELD = "term"
 _CLUSTER_FIELD = "cluster"
 _TERM_NAME_FIELD = "term_name"
 _CLUSTER_LABEL_OUTPUT_FIELDS = ["cluster", "label", "pval", "qval", "score", "n", "term", "fe"]
-
-
-def _summarize_terms(
-    words: Iterable[str],
-    weights: Optional[Iterable[float]] = None,
-    *,
-    max_words: int = 6,
-) -> str:
-    """
-    Compresses term phrases into a short representative label.
-    Uses NLTK tokenization/stopwords/lemmatization when available and falls back to regex
-    tokenization otherwise.
-
-    Args:
-        words (Iterable[str]): Term phrases.
-        weights (Optional[Iterable[float]]): Optional term weights. Defaults to None.
-
-    Kwargs:
-        max_words (int): Maximum number of tokens in the output. Defaults to 6.
-
-    Returns:
-        str: Space-separated representative label.
-
-    Raises:
-        ValueError: If weights length does not match words length.
-    """
-    # Align optional weights to terms and validate equal lengths.
-    counts = Counter()
-    words_iter = list(words)
-    if weights is None:
-        weights = [1.0] * len(words_iter)
-    else:
-        weights = list(weights)
-        if len(weights) != len(words_iter):
-            raise ValueError("weights length must match words length")
-
-    # Prefer richer NLTK normalization; fallback to regex-only tokenization.
-    try:
-        from nltk.corpus import stopwords
-        from nltk.stem import WordNetLemmatizer
-        from nltk.tokenize import word_tokenize
-
-        stop_words = set(stopwords.words("english"))
-        lemmatizer = WordNetLemmatizer()
-
-        def tokenize(text: str) -> List[str]:
-            return word_tokenize(text)
-
-        def normalize(tok: str) -> Optional[str]:
-            tok = re.sub(r"[^\w\-]", "", tok.lower())
-            if not tok or tok in stop_words:
-                return None
-            return lemmatizer.lemmatize(tok)
-
-    # Keep labeling usable even when NLTK or corpora are unavailable.
-    except (ImportError, LookupError):
-
-        def tokenize(text: str) -> List[str]:
-            return re.split(r"\s+", text)
-
-        def normalize(tok: str) -> Optional[str]:
-            tok = re.sub(r"[^\w\-]", "", tok.lower())
-            return tok or None
-
-    # Aggregate weighted token frequencies across all phrases.
-    for phrase, weight in zip(words_iter, weights):
-        for token in tokenize(str(phrase)):
-            token = normalize(token)
-            if token is None:
-                continue
-            counts[token] += weight
-
-    # Return a stable placeholder when no usable tokens remain.
-    if not counts:
-        return "N/A"
-
-    top_tokens = [tok for tok, _ in counts.most_common(max_words)]
-    return " ".join(top_tokens)
 
 
 def _cluster_size_from_rows(sub: pd.DataFrame) -> Optional[int]:
@@ -169,6 +93,56 @@ def _resolve_rank_spec(
     return "pval" if rank_by == "p" else "qval"
 
 
+def _jaccard(a: Set[Any], b: Set[Any]) -> float:
+    """
+    Computes the Jaccard index of two sets.
+
+    Args:
+        a (Set[Any]): First set.
+        b (Set[Any]): Second set.
+
+    Returns:
+        float: Size of the intersection over the size of the union (0.0 when both are empty).
+    """
+    union = len(a | b)
+    return len(a & b) / union if union else 0.0
+
+
+def _select_distinct_rows(
+    ranked: pd.DataFrame,
+    members: Dict[str, Set[Any]],
+    *,
+    jaccard: float,
+) -> Set[Hashable]:
+    """
+    Selects the rows to keep, walking from most to least significant. A row is dropped when a row
+    already kept in its cluster has a Jaccard index with it that is above zero and at least
+    `jaccard`.
+
+    Args:
+        ranked (pd.DataFrame): Results rows ordered from most to least significant.
+        members (Dict[str, Set[Any]]): Term to member labels.
+
+    Kwargs:
+        jaccard (float): Jaccard index from which a term counts as a repeat.
+
+    Returns:
+        Set[Hashable]: Index labels of the rows to keep.
+    """
+    kept: Set[Hashable] = set()
+    kept_terms: Dict[Any, List[str]] = {}
+    for idx, cid, term in zip(ranked.index, ranked[_CLUSTER_FIELD], ranked[_TERM_FIELD]):
+        # Compare against the terms already kept in the same cluster.
+        repeats = any(
+            0.0 < _jaccard(members[term], members[other]) >= jaccard
+            for other in kept_terms.get(cid, [])
+        )
+        if not repeats:
+            kept.add(idx)
+            kept_terms.setdefault(cid, []).append(term)
+    return kept
+
+
 def _select_best_term_index(
     sub: pd.DataFrame,
     *,
@@ -220,6 +194,8 @@ class Results:
         clusters: Optional[Clusters] = None,
         layout: Optional[ClusterLayout] = None,
         parent: Optional[Results] = None,
+        background_labels: Optional[np.ndarray] = None,
+        annotation_terms: Optional[Iterable[str]] = None,
     ) -> None:
         """
         Initializes the Results instance.
@@ -232,12 +208,27 @@ class Results:
             clusters (Optional[Clusters]): Clusters associated with these results. Defaults to None.
             layout (Optional[ClusterLayout]): Cached layout for plotting. Defaults to None.
             parent (Optional[Results]): Parent results for provenance. Defaults to None.
+            annotation_terms (Optional[Iterable[str]]): Full filtered library for compressed-label
+                word rarity. Inherited from parent results when available. Defaults to None.
+            background_labels (Optional[np.ndarray]): Effective enrichment universe labels.
+                Defaults to the matrix's inherited universe, or its own labels.
         """
         self.df = df
         self.matrix = matrix
         self.clusters = clusters
         self.parent = parent
         self._layout = layout
+        if annotation_terms is None and parent is not None:
+            annotation_terms = parent._annotation_terms
+        self._annotation_terms = tuple(annotation_terms) if annotation_terms is not None else None
+        if background_labels is None and matrix is not None:
+            background_labels = matrix._background_labels
+            if background_labels is None:
+                background_labels = matrix.labels
+        # A label snapshot preserves the universe without retaining a parent analysis.
+        self._background_labels = (
+            background_labels.copy() if background_labels is not None else None
+        )
 
     def filter(self, expr, **kwargs) -> Results:
         """
@@ -259,6 +250,67 @@ class Results:
             clusters=self.clusters,
             layout=self._layout,
             parent=self,
+            background_labels=self._background_labels,
+        )
+
+    def drop_redundant(
+        self,
+        annotations: Annotations,
+        *,
+        jaccard: float = 0.5,
+        rank_by: str = "p",
+    ) -> Results:
+        """
+        Returns a Results object without near-duplicate terms. Within each cluster, rows are
+        walked from most to least significant, and a term is dropped when a term already kept in
+        that cluster shares at least `jaccard` of its labels (Jaccard index over the terms' labels
+        in the matrix). Enrichment statistics are not recomputed.
+
+        Args:
+            annotations (Annotations): Annotations that define each term's labels.
+
+        Kwargs:
+            jaccard (float): Jaccard index, between 0 and 1, from which a term counts as a repeat
+                of a more significant one. Defaults to 0.5.
+            rank_by (str): Statistic that orders terms, one of {"p", "q"}. Ties break by p-value,
+                then term. Defaults to "p".
+
+        Returns:
+            Results: New Results object with the distinct rows, in their original order.
+
+        Raises:
+            KeyError: If required columns are missing.
+            ValueError: If jaccard is outside [0, 1], if the matrix is not attached, or if a
+                term is not in `annotations`.
+        """
+        # Validation
+        if not 0.0 <= jaccard <= 1.0:
+            raise ValueError("jaccard must be between 0 and 1")
+        if self.matrix is None:
+            raise ValueError("Results must have matrix to drop redundant terms")
+        for column in (_CLUSTER_FIELD, _TERM_FIELD):
+            if column not in self.df.columns:
+                raise KeyError(f"Missing column: {column}")
+        score_col = _resolve_rank_spec(rank_by=rank_by)
+        if score_col not in self.df.columns:
+            raise KeyError(f"Missing column required for rank_by={rank_by!r}: {score_col}")
+        members = annotations.labels_for_universe(self.matrix.labels)
+        unknown = set(self.df[_TERM_FIELD]) - set(members)
+        if unknown:
+            raise ValueError(f"Terms not found in annotations: {sorted(unknown)[:5]}")
+
+        # Order by significance, then keep the distinct rows in the original order.
+        sort_cols = [score_col]
+        sort_cols += [c for c in ("pval", _TERM_FIELD) if c in self.df.columns and c != score_col]
+        ranked = self.df.sort_values(sort_cols, kind="mergesort")
+        kept = _select_distinct_rows(ranked, members, jaccard=jaccard)
+        return Results(
+            self.df[self.df.index.isin(kept)],
+            matrix=self.matrix,
+            clusters=self.clusters,
+            layout=self._layout,
+            parent=self,
+            background_labels=self._background_labels,
         )
 
     def _subset_from_labels(self, labels: Iterable[Hashable]) -> Results:
@@ -285,12 +337,18 @@ class Results:
             df_sub,
             axis=self.matrix.axis,
         )
+        sub_matrix._background_labels = (
+            self._background_labels.copy()
+            if self._background_labels is not None
+            else self.matrix.labels.copy()
+        )
         return Results(
             df=pd.DataFrame(),
             matrix=sub_matrix,
             clusters=None,
             layout=None,
             parent=self,
+            background_labels=self._background_labels,
         )
 
     def subset(
@@ -298,7 +356,8 @@ class Results:
         cluster: int,
     ) -> Results:
         """
-        Returns a Results object restricted to a single cluster.
+        Returns a Results object restricted to a single cluster. The subset matrix inherits
+        the effective enrichment universe for subsequent analyses.
 
         Args:
             cluster (int): Cluster id to subset.
@@ -317,7 +376,8 @@ class Results:
         clusters: Iterable[int],
     ) -> Results:
         """
-        Returns a Results object restricted to the union of one or more clusters.
+        Returns a Results object restricted to the union of one or more clusters. The subset
+        matrix inherits the effective enrichment universe for subsequent analyses.
 
         Args:
             clusters (Iterable[int]): Cluster ids to subset.
@@ -433,6 +493,7 @@ class Results:
             clusters=self.clusters,
             layout=self._layout,
             parent=self,
+            background_labels=self._background_labels,
         )
 
     def with_qvalues(self, *, method: str = "global") -> Results:
@@ -489,6 +550,7 @@ class Results:
             clusters=self.clusters,
             layout=self._layout,
             parent=self,
+            background_labels=self._background_labels,
         )
 
     def cluster_layout(self) -> ClusterLayout:
@@ -519,7 +581,10 @@ class Results:
             rank_by (str): Ranking statistic for representative terms, one of {"p", "q"}.
                 Defaults to "p".
             label_mode (str): One of {"top_term", "compressed"}. Defaults to "top_term".
-            max_words (int): Maximum words for compressed labels. Defaults to 6.
+            max_words (int): Maximum words for compressed labels. Defaults to 6. Compressed
+                labels preserve casing, omit filler words, and favor words rare in the full
+                filtered annotation library when it has at least 30 terms. Manually constructed
+                results use distinct result terms when no library context is supplied.
 
         Returns:
             pd.DataFrame: Columns ["cluster", "label", "pval", "qval", "score", "n", "term", "fe"].
@@ -542,10 +607,18 @@ class Results:
         # Resolve display label source with optional human-readable fallback.
         label_source = _TERM_NAME_FIELD if _TERM_NAME_FIELD in self.df.columns else _TERM_FIELD
 
-        # Precompute compressed-mode weights.
+        # Resolve weights and library rarity once, before grouping by cluster.
         df = self.df.copy()
+        word_rarity = None
         if label_mode == "compressed":
             df["_weight"] = -np.log10(df[score_col].clip(lower=1e-300))
+            names = df[_TERM_FIELD].astype(str)
+            if label_source != _TERM_FIELD:
+                names = df[label_source].where(df[label_source].notna(), names).astype(str)
+            term_names = dict(zip(df[_TERM_FIELD].astype(str), names))
+            terms = self._annotation_terms if self._annotation_terms is not None else term_names
+            library = list(dict.fromkeys(term_names.get(str(term), str(term)) for term in terms))
+            word_rarity = _word_rarity(library)
 
         # Build one canonical label row per cluster.
         rows = []
@@ -570,6 +643,7 @@ class Results:
                     labels,
                     sub["_weight"].tolist(),
                     max_words=max_words,
+                    word_rarity=word_rarity,
                 )
                 best_idx = _select_best_term_index(sub, score_col=score_col)
                 best_term = str(sub.loc[best_idx, _TERM_FIELD])

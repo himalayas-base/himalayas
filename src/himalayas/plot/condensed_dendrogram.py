@@ -831,10 +831,11 @@ def _render_condensed(spec: CondensedDendrogramSpec) -> CondensedDendrogramPlot:
     row_pitch = float(np.mean(np.diff(y))) if len(y) > 1 else 10.0
     bar_height = row_pitch * float(spec.sigbar_height)
     for i, score in enumerate(scores):
-        if not np.isfinite(score) or score <= 0:
+        if not np.isfinite(score) or score < 0:
             val = 0.0
         else:
-            lp = -np.log10(score)
+            # Use the smallest positive float for underflowed zero scores.
+            lp = -np.log10(max(score, np.nextafter(0.0, 1.0)))
             if norm is None:
                 val = np.clip((lp - spec.sigbar_min_logp) / denom, 0, 1)
             else:

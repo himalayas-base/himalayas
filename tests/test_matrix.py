@@ -3,6 +3,7 @@ tests/test_matrix
 ~~~~~~~~~~~~~~~~~
 """
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -66,3 +67,21 @@ def test_matrix_rejects_empty():
     df = pd.DataFrame([], index=[], columns=[])
     with pytest.raises(ValueError):
         Matrix(df)
+
+
+@pytest.mark.api
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_matrix_rejects_nonfinite_values(value):
+    """
+    Ensures nonfinite matrix values are rejected without changing the input.
+
+    Args:
+        value (float): Nonfinite value to reject.
+    """
+    df = pd.DataFrame([[1.0, value], [0.0, 2.0]], index=["a", "b"], columns=["x", "y"])
+    original = df.copy()
+
+    with pytest.raises(ValueError, match="Matrix values must be finite"):
+        Matrix(df)
+
+    pd.testing.assert_frame_equal(df, original)

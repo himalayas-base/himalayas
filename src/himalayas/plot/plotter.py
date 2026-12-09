@@ -16,8 +16,11 @@ from .renderers import (
     AxesRenderer,
     BoundaryRegistry,
     ClusterLabelsRenderer,
+    ColDendrogramRenderer,
+    ColLabelBarRenderer,
     ColorbarRenderer,
     CompactLabelsRenderer,
+    CutLineRenderer,
     LabelLegendRenderer,
     DendrogramRenderer,
     MatrixRenderer,
@@ -35,6 +38,28 @@ from .renderers.label_bar import render_label_bar_track
 from .style import StyleConfig
 from .track_layout import TrackLayoutManager
 from ..core.results import Results
+
+
+def _coerce_label_values(values: Mapping[Hashable, Any], caller: str) -> Dict[Hashable, Any]:
+    """
+    Converts label-bar values to a dict.
+
+    Args:
+        values (Mapping[Hashable, Any]): Mapping from axis label to category or numeric value.
+        caller (str): Public method name, used in the error message.
+
+    Returns:
+        Dict[Hashable, Any]: The values as a dict.
+
+    Raises:
+        TypeError: If values cannot be converted to a dict.
+    """
+    if isinstance(values, dict):
+        return values
+    try:
+        return dict(values)
+    except Exception as exc:
+        raise TypeError(f"{caller} expects values convertible to dict") from exc
 
 
 class Plotter:
@@ -221,8 +246,9 @@ class Plotter:
         show_only_present: bool = True,
     ) -> Plotter:
         """
-        Declares a categorical legend block for a row-level label bar.
-        The referenced bar must be declared with plot_label_bar(name=..., mode="categorical", ...).
+        Declares a categorical legend block for a row- or column-level label bar.
+        The referenced bar must be declared with plot_label_bar(name=..., mode="categorical", ...)
+        or plot_col_label_bar(name=..., mode="categorical", ...).
 
         Kwargs:
             name (str): Label-bar name to explain.
@@ -529,7 +555,7 @@ class Plotter:
 
     def _resolve_label_legend_specs(self) -> List[Dict[str, Any]]:
         """
-        Resolves categorical label-legend specs against declared row-level label tracks.
+        Resolves categorical label-legend specs against declared row- and column-level label bars.
 
         Returns:
             list[Dict[str, Any]]: Normalized label-legend specs.
@@ -544,21 +570,25 @@ class Plotter:
         enabled_tracks = [t for t in self._track_layout.tracks if t.get("enabled", True)]
         track_by_name = {track["name"]: track for track in enabled_tracks}
         row_track_names = [t["name"] for t in enabled_tracks if t.get("kind") == "row"]
-        available_row_tracks = sorted(row_track_names)
+        col_bars = {kw["name"]: kw for layer, kw in self._layers if layer == "col_label_bar"}
+        available_bars = sorted(row_track_names + list(col_bars))
         resolved = []
         for spec in self._label_legends:
             name = spec["name"]
             track = track_by_name.get(name, None)
+            col_bar = col_bars.get(name, None)
             # Validation
-            if track is None:
+            if track is None and col_bar is None:
                 raise ValueError(
-                    "Unknown label-legend name "
-                    f"{name!r}. Available row label bars: {available_row_tracks}"
+                    "Unknown label-legend name " f"{name!r}. Available label bars: {available_bars}"
                 )
-            if track.get("kind") != "row":
+            if track is not None and col_bar is not None:
+                raise ValueError(f"label legend {name!r} matches both a row and a column label bar")
+            if track is not None and track.get("kind") != "row":
                 raise ValueError(f"label legend {name!r} must reference a row-level label bar")
 
-            payload = track.get("payload", {})
+            payload = col_bar if track is None else track.get("payload", {})
+            axis_ids = self.matrix.df.columns if track is None else self.matrix.df.index
             mode = payload.get("mode", "categorical")
             # Validation
             if mode != "categorical":
@@ -573,8 +603,7 @@ class Plotter:
 
             # Resolve visible categories and legend title from bar payload plus legend overrides.
             values = payload.get("values", {})
-            row_ids = list(self.matrix.df.index)
-            present_categories = {values.get(row_id, None) for row_id in row_ids}
+            present_categories = {values.get(axis_id, None) for axis_id in axis_ids}
             show_only_present = bool(spec.get("show_only_present", True))
             title = spec.get("title", None)
             if title is None or str(title) == "":
@@ -938,15 +967,16 @@ class Plotter:
         rotation: float = 0,
     ) -> Plotter:
         """
-        Declares titles for bar tracks (shown below bars in label panel).
+        Declares titles for bar tracks (shown below row bars in the label panel, and beside
+        column bars).
 
         Kwargs:
             fontsize (Optional[float]): Title font size (points). Defaults to 10.
             font (Optional[str]): Font family for title text. Defaults to "Helvetica".
             color (Optional[str]): Title text color. Defaults to style text_color.
             alpha (float): Title text opacity. Defaults to 1.0.
-            pad (Optional[float]): Vertical offset from track to title text (points).
-                Defaults to 2.
+            pad (Optional[float]): Offset from the bar to its title text (points); vertical for
+                row bars, horizontal for column bars. Defaults to 2.
             rotation (float): Title text rotation in degrees. Defaults to 0.
 
         Returns:
@@ -998,6 +1028,192 @@ class Plotter:
         self._layers.append(("dendrogram", layer_kwargs))
         return self
 
+    def plot_col_dendrogram(
+        self,
+        *,
+        axes: Optional[Sequence[float]] = None,
+        color: Optional[str] = None,
+        linewidth: Optional[float] = None,
+        data_pad: float = 0.25,
+        height: Optional[float] = None,
+    ) -> Plotter:
+        """
+        Declares a dendrogram layer aligned to the matrix columns, with the root at the top.
+        Requires results from `Analysis.finalize(col_cluster=True, col_dendrogram=True)`.
+
+        Kwargs:
+            axes (Optional[Sequence[float]]): Axes position [x0, y0, width, height] in figure
+                fraction. Defaults to a box spanning the matrix columns, directly above the
+                matrix and any column label bars, with height style col_dendro_height.
+            color (Optional[str]): Dendrogram line color. Defaults to style dendro_color.
+            linewidth (Optional[float]): Dendrogram line width. Defaults to style dendro_lw.
+            data_pad (float): Data-space padding to prevent edge clipping in the dendrogram panel.
+                Defaults to 0.25.
+            height (Optional[float]): Height of the default axes box in figure fraction. Ignored
+                when `axes` is set. Defaults to style col_dendro_height.
+
+        Returns:
+            Plotter: Self for chaining.
+
+        Raises:
+            ValueError: If the results carry no column linkage, or if `height` is not positive.
+        """
+        # Validation
+        if self.results.cluster_layout().col_linkage is None:
+            raise ValueError(
+                "plot_col_dendrogram() requires Analysis.finalize(col_cluster=True, "
+                "col_dendrogram=True)."
+            )
+        if height is not None and height <= 0:
+            raise ValueError("plot_col_dendrogram height must be > 0")
+        layer_kwargs: Dict[str, Any] = {"data_pad": data_pad}
+        if axes is not None:
+            layer_kwargs["axes"] = axes
+        if color is not None:
+            layer_kwargs["color"] = color
+        if linewidth is not None:
+            layer_kwargs["linewidth"] = linewidth
+        if height is not None:
+            layer_kwargs["height"] = height
+        self._layers.append(("col_dendrogram", layer_kwargs))
+        return self
+
+    def plot_col_label_bar(
+        self,
+        values: Mapping[Hashable, Any],
+        *,
+        name: str = "col_label_bar",
+        mode: str = "categorical",
+        colors: Optional[Dict] = None,
+        cmap: str = "viridis",
+        vmin: Optional[float] = None,
+        vmax: Optional[float] = None,
+        missing_color: Optional[str] = None,
+        height: Optional[float] = None,
+        title: Optional[str] = None,
+        title_position: str = "right",
+        enabled: bool = True,
+    ) -> Plotter:
+        """
+        Declares a single column-level annotation bar as a strip above the matrix. Preserves
+        clustering and ordering because it is purely visual. Several bars stack upward in
+        declaration order, and a column dendrogram sits above them.
+
+        Args:
+            values (Mapping): Mapping from column identifier (matrix column label) to either:
+                - categorical value (mode="categorical")
+                - numeric value (mode="continuous")
+
+        Kwargs:
+            name (str): Bar name, also used by `add_label_legend`. Defaults to "col_label_bar".
+            mode ({"categorical", "continuous"}): Rendering mode; drives color mapping.
+                Defaults to "categorical".
+            colors (Optional[Dict]): Category -> color mapping (categorical mode, required).
+                Defaults to None.
+            cmap (str): Matplotlib colormap name (continuous mode). Defaults to "viridis".
+            vmin (Optional[float]): Color scale minimum (continuous mode). Defaults to None.
+            vmax (Optional[float]): Color scale maximum (continuous mode). Defaults to None.
+            missing_color (Optional[str]): Color for missing values. Defaults to None.
+            height (Optional[float]): Bar height in figure fraction. Defaults to style
+                col_label_bar_height.
+            title (Optional[str]): Optional bar title shown beside the bar when
+                `plot_bar_labels()` is declared. Defaults to None.
+            title_position (str): Title side, one of {"left", "right"}. Defaults to "right".
+            enabled (bool): Whether to register the bar. Defaults to True.
+
+        Returns:
+            Plotter: Self for chaining.
+
+        Raises:
+            TypeError: If values cannot be converted to a dict.
+            ValueError: If a column bar with this name is already declared, if `height` is
+                not positive, or if `title_position` is not "left" or "right".
+        """
+        # Validation
+        values = _coerce_label_values(values, "plot_col_label_bar")
+        if not enabled:
+            return self
+        if any(layer == "col_label_bar" and kw["name"] == name for layer, kw in self._layers):
+            raise ValueError(f"column label bar already declared for name {name!r}")
+        if height is not None and height <= 0:
+            raise ValueError("plot_col_label_bar height must be > 0")
+        if title_position not in {"left", "right"}:
+            raise ValueError("title_position must be 'left' or 'right'")
+        self._layers.append(
+            (
+                "col_label_bar",
+                {
+                    "name": name,
+                    "values": values,
+                    "mode": mode,
+                    "colors": colors,
+                    "cmap": cmap,
+                    "vmin": vmin,
+                    "vmax": vmax,
+                    "missing_color": missing_color,
+                    "height": height,
+                    "title": title,
+                    "title_position": title_position,
+                },
+            )
+        )
+        return self
+
+    def plot_cut_line(
+        self,
+        *,
+        threshold: Optional[float] = None,
+        color: str = "#c0392b",
+        linestyle: str = "--",
+        linewidth: float = 1.0,
+        scissors: bool = True,
+        scissors_size: float = 12.0,
+    ) -> Plotter:
+        """
+        Declares a vertical cut line on the dendrogram, with optional scissors at its foot.
+        Must be declared after `plot_dendrogram()`.
+
+        Kwargs:
+            threshold (Optional[float]): Dendrogram height at which to draw the line. Defaults to
+                the threshold used to cut the clusters.
+            color (str): Line and scissors color. Defaults to "#c0392b".
+            linestyle (str): Matplotlib line style. Defaults to "--".
+            linewidth (float): Line width. Defaults to 1.0.
+            scissors (bool): Whether to draw scissors at the foot of the line, in the line color.
+                Defaults to True.
+            scissors_size (float): Scissors size in points. Defaults to 12.0.
+
+        Returns:
+            Plotter: Self for chaining.
+
+        Raises:
+            ValueError: If `plot_dendrogram()` has not been declared first, if `threshold` is
+                None and the results carry no clusters, or if `scissors_size` is not positive.
+        """
+        # Validation
+        if not any(layer == "dendrogram" for layer, _ in self._layers):
+            raise ValueError("plot_cut_line() must be declared after plot_dendrogram().")
+        if scissors_size <= 0:
+            raise ValueError("scissors_size must be positive.")
+        if threshold is None:
+            if self.results.clusters is None:
+                raise ValueError("plot_cut_line() needs `threshold` when results have no clusters.")
+            threshold = self.results.clusters.threshold
+        self._layers.append(
+            (
+                "cut_line",
+                {
+                    "threshold": float(threshold),
+                    "color": color,
+                    "linestyle": linestyle,
+                    "linewidth": linewidth,
+                    "scissors": scissors,
+                    "scissors_size": float(scissors_size),
+                },
+            )
+        )
+        return self
+
     def plot_label_bar(
         self,
         values: Mapping[Hashable, Any],
@@ -1047,11 +1263,7 @@ class Plotter:
         Raises:
             TypeError: If values cannot be converted to a dict.
         """
-        if not isinstance(values, dict):
-            try:
-                values = dict(values)
-            except Exception as exc:
-                raise TypeError("plot_label_bar expects values convertible to dict") from exc
+        values = _coerce_label_values(values, "plot_label_bar")
         self._register_label_track(
             name=name,
             kind="row",
@@ -1692,6 +1904,15 @@ class Plotter:
                     continue
                 boundary_registry.register(b, lw=lw, color=color, alpha=alpha)
 
+        # Column bars stack upward from the matrix; a column dendrogram sits above all of them.
+        col_bar_heights = [
+            kw["height"] if kw["height"] is not None else self._style["col_label_bar_height"]
+            for layer, kw in self._layers
+            if layer == "col_label_bar"
+        ]
+        col_bar_total = sum(col_bar_heights)
+        col_bar_offsets = iter([sum(col_bar_heights[:i]) for i in range(len(col_bar_heights))])
+
         # Render declared layers in order.
         for layer, kwargs in self._layers:
             if layer == "matrix":
@@ -1717,13 +1938,30 @@ class Plotter:
                 renderer.render(fig, ax, self.matrix, layout, self._style)
             elif layer == "dendrogram":
                 renderer = DendrogramRenderer(**kwargs)
-                renderer.render(
+                dendrogram_ax = renderer.render(
                     fig,
                     self.matrix,
                     layout,
                     self._style,
                     results=self.results,
                 )
+            elif layer == "col_dendrogram":
+                renderer = ColDendrogramRenderer(**kwargs)
+                renderer.render(fig, ax, self.matrix, layout, self._style, y_offset=col_bar_total)
+            elif layer == "col_label_bar":
+                renderer = ColLabelBarRenderer(**kwargs)
+                renderer.render(
+                    fig,
+                    ax,
+                    self.matrix,
+                    layout,
+                    self._style,
+                    y_offset=next(col_bar_offsets),
+                    bar_labels_kwargs=bar_kwargs,
+                )
+            elif layer == "cut_line":
+                renderer = CutLineRenderer(**kwargs)
+                renderer.render(dendrogram_ax)
             elif layer == "title":
                 renderer = AxesRenderer("title", **kwargs)
                 renderer.render(fig, ax, self.matrix, layout, self._style)

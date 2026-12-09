@@ -65,9 +65,10 @@ def _scale_cluster_values(
     Returns:
         np.ndarray: Scaled values in [0, 1], NaN preserved.
     """
-    # Convert to -log10 scale.
+    # Keep underflowed zero scores finite without changing positive scores or missing data.
+    safe_values = np.where(values == 0, np.nextafter(0.0, 1.0), values)
     with np.errstate(divide="ignore", invalid="ignore"):
-        logp = -np.log10(values)
+        logp = -np.log10(safe_values)
     # Identify valid entries.
     valid = np.isfinite(logp) & (logp >= 0)
     if not np.any(valid):

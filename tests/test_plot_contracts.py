@@ -8,9 +8,11 @@ import numpy as np
 import pandas as pd
 import pytest
 from matplotlib.colors import Normalize, to_rgba
+from matplotlib.offsetbox import AnnotationBbox
+from scipy.cluster.hierarchy import dendrogram
 
 from conftest import extract_figure_text, use_agg_backend
-from himalayas import Results
+from himalayas import Analysis, Annotations, Matrix, Results
 from himalayas.core.clustering import cluster
 from himalayas.plot import Plotter
 from himalayas.plot.renderers._label_format import format_label_prefix
@@ -366,6 +368,42 @@ def test_plotter_colorbars_only_renders_without_matrix(toy_results):
         )
     finally:
         plt.show = plt_show
+
+
+@pytest.mark.api
+@pytest.mark.parametrize("cmap_as_object", [False, True])
+@pytest.mark.parametrize("extension", ["png", "pdf", "svg"])
+def test_plotter_colorbar_exports(toy_results, tmp_path, cmap_as_object, extension):
+    """
+    Ensures named and object colormaps render gradients and export to raster and vector files.
+
+    Args:
+        toy_results (Results): Results fixture with clusters and layout.
+        tmp_path (Path): Temporary output directory.
+        cmap_as_object (bool): Whether to supply a Colormap object instead of a name.
+        extension (str): Export format.
+    """
+    plt = use_agg_backend()
+    cmap = plt.get_cmap("RdBu_r") if cmap_as_object else "RdBu_r"
+    plotter = (
+        Plotter(toy_results)
+        .add_colorbar(name="matrix", cmap=cmap, norm=Normalize(-1, 1))
+        .plot_colorbars()
+    )
+    out = tmp_path / f"colorbar.{extension}"
+    plotter.save(out, dpi=100, bbox_inches="tight")
+    assert out.stat().st_size > 1000
+    fig = plt.gcf()
+    fig.canvas.draw()
+    # Verify the rendered mappable uses the requested end-point colors.
+    meshes = [
+        artist
+        for ax in fig.axes
+        for artist in ax.collections
+        if artist.get_array() is not None and artist.get_array().size > 1
+    ]
+    assert meshes
+    np.testing.assert_allclose(meshes[-1].cmap([0.0, 1.0]), plt.get_cmap("RdBu_r")([0.0, 1.0]))
 
 
 @pytest.mark.api
@@ -734,6 +772,7 @@ def test_plot_colorbars_tick_decimals_contract(toy_results):
         )
         plotter.show()
         fig = plotter._fig
+        fig.canvas.draw()
         tick_texts = [t.get_text() for ax in fig.axes for t in ax.get_xticklabels()]
         tick_texts = [txt for txt in tick_texts if txt]
         assert "0.12" in tick_texts
@@ -1658,3 +1697,517 @@ def test_track_layout_unknown_order_raises():
 
     with pytest.raises(ValueError):
         manager.compute_layout(base_x=0.0, gutter_width=0.0)
+
+
+def _cut_line_artists(plotter):
+    """
+    Returns the cut line and scissors artists from a rendered Plotter.
+
+    Args:
+        plotter (Plotter): Plotter whose figure has been rendered.
+
+    Returns:
+        tuple[list, list]: Vertical dashed Line2D artists and AnnotationBbox artists.
+    """
+    lines, icons = [], []
+    for ax in plotter._fig.axes:
+        lines += [ln for ln in ax.lines if ln.get_linestyle() == "--"]
+        icons += [a for a in ax.artists if isinstance(a, AnnotationBbox)]
+    return lines, icons
+
+
+@pytest.mark.api
+def test_plot_cut_line_defaults_to_cluster_threshold(toy_results):
+    """
+    Ensures the cut line sits at the clustering threshold and draws scissors by default.
+
+    Args:
+        toy_results (Results): Results fixture with clusters and layout.
+    """
+    use_agg_backend()
+    plotter = Plotter(toy_results).plot_dendrogram().plot_cut_line().plot_matrix()
+    plotter._render()
+    lines, icons = _cut_line_artists(plotter)
+    assert len(lines) == 1
+    assert list(lines[0].get_xdata()) == [toy_results.clusters.threshold] * 2
+    assert len(icons) == 1
+
+
+@pytest.mark.api
+def test_plot_cut_line_honors_style_options(toy_results):
+    """
+    Ensures threshold, color, linestyle, linewidth, and scissors options are applied.
+
+    Args:
+        toy_results (Results): Results fixture with clusters and layout.
+    """
+    use_agg_backend()
+    plotter = (
+        Plotter(toy_results)
+        .plot_dendrogram()
+        .plot_cut_line(threshold=1.5, color="blue", linestyle="--", linewidth=2.0, scissors=False)
+        .plot_matrix()
+    )
+    plotter._render()
+    lines, icons = _cut_line_artists(plotter)
+    assert list(lines[0].get_xdata()) == [1.5, 1.5]
+    assert lines[0].get_color() == "blue"
+    assert lines[0].get_linewidth() == 2.0
+    assert icons == []
+
+
+@pytest.mark.api
+def test_plot_cut_line_scissors_follow_color_and_size(toy_results):
+    """
+    Ensures the scissors use the line color and scale with `scissors_size`.
+
+    Args:
+        toy_results (Results): Results fixture with clusters and layout.
+    """
+    use_agg_backend()
+    widths = {}
+    for size in (8.0, 24.0):
+        plotter = (
+            Plotter(toy_results)
+            .plot_dendrogram()
+            .plot_cut_line(color="blue", scissors_size=size)
+            .plot_matrix()
+        )
+        plotter._render()
+        plotter._fig.canvas.draw()
+        _lines, icons = _cut_line_artists(plotter)
+        widths[size] = (
+            icons[0].offsetbox.get_window_extent(plotter._fig.canvas.get_renderer()).width
+        )
+        assert {c.get_edgecolor()[:3] for c in icons[0].offsetbox.get_children()[:2]} == {
+            (0.0, 0.0, 1.0)
+        }
+    assert widths[24.0] > 2.5 * widths[8.0]
+
+
+@pytest.mark.api
+def test_plot_cut_line_requires_dendrogram_first(toy_results):
+    """
+    Ensures plot_cut_line() raises unless plot_dendrogram() was declared before it.
+
+    Args:
+        toy_results (Results): Results fixture with clusters and layout.
+
+    Raises:
+        ValueError: If no dendrogram layer precedes the cut line.
+    """
+    with pytest.raises(ValueError):
+        Plotter(toy_results).plot_cut_line()
+    with pytest.raises(ValueError):
+        Plotter(toy_results).plot_cut_line().plot_dendrogram()
+    with pytest.raises(ValueError):
+        Plotter(toy_results).plot_dendrogram().plot_cut_line(scissors_size=0)
+
+
+def _col_tree_results(n_cols=6):
+    """
+    Builds finalized Results whose layout carries a column linkage.
+
+    Args:
+        n_cols (int): Number of matrix columns. Defaults to 6.
+
+    Returns:
+        Results: Results from finalize(col_cluster=True, col_dendrogram=True).
+    """
+    rng = np.random.default_rng(3)
+    labels = list("abcdefghij")
+    matrix = Matrix(pd.DataFrame(rng.normal(size=(10, n_cols)), index=labels))
+    annotations = Annotations({"t1": labels[:5], "t2": labels[5:]}, matrix)
+    analysis = Analysis(matrix, annotations).cluster(linkage_threshold=3.0).enrich()
+    return analysis.finalize(col_cluster=True, col_dendrogram=True).results
+
+
+@pytest.mark.api
+def test_plot_col_dendrogram_aligns_leaves_with_matrix_columns():
+    """
+    Ensures the column dendrogram draws one branch per merge, with its leaves centered over the
+    matrix columns and the tree's leaf order equal to the layout's column order.
+    """
+    use_agg_backend()
+    results = _col_tree_results(n_cols=6)
+    layout = results.cluster_layout()
+    plotter = Plotter(results).plot_col_dendrogram().plot_matrix()
+    plotter._render()
+
+    tree_ax = next(ax for ax in plotter._fig.axes if ax.lines)
+    assert len(tree_ax.lines) == 5
+    leaf_x = sorted(
+        x for line in tree_ax.lines for x, y in zip(line.get_xdata(), line.get_ydata()) if y == 0
+    )
+    assert leaf_x == pytest.approx(list(range(6)))
+    leaves = dendrogram(layout.col_linkage, no_plot=True)["leaves"]
+    assert leaves == layout.col_order.tolist()
+
+
+@pytest.mark.api
+def test_plot_col_dendrogram_honors_style_options_and_defaults():
+    """
+    Ensures color, linewidth, and axes position override the style defaults, which otherwise
+    match the row dendrogram color and width.
+    """
+    use_agg_backend()
+    results = _col_tree_results()
+    default = Plotter(results).plot_col_dendrogram().plot_matrix()
+    default._render()
+    default_ax = next(ax for ax in default._fig.axes if ax.lines)
+    assert default_ax.lines[0].get_color() == DEFAULT_STYLE["dendro_color"]
+    assert default_ax.lines[0].get_linewidth() == DEFAULT_STYLE["dendro_lw"]
+    matrix = default._fig.axes[0].get_position()
+    assert list(default_ax.get_position().bounds) == pytest.approx(
+        [matrix.x0, matrix.y1, matrix.width, DEFAULT_STYLE["col_dendro_height"]]
+    )
+
+    custom = (
+        Plotter(results)
+        .plot_col_dendrogram(axes=[0.2, 0.9, 0.4, 0.08], color="red", linewidth=2.5)
+        .plot_matrix()
+    )
+    custom._render()
+    custom_ax = next(ax for ax in custom._fig.axes if ax.lines)
+    assert custom_ax.lines[0].get_color() == "red"
+    assert custom_ax.lines[0].get_linewidth() == 2.5
+    assert list(custom_ax.get_position().bounds) == pytest.approx([0.2, 0.9, 0.4, 0.08])
+
+    taller = Plotter(results).plot_col_dendrogram(height=0.07).plot_matrix()
+    taller._render()
+    taller_ax = next(ax for ax in taller._fig.axes if ax.lines)
+    assert taller_ax.get_position().height == pytest.approx(0.07)
+    assert taller_ax.get_position().y0 == pytest.approx(default_ax.get_position().y0)
+    with pytest.raises(ValueError):
+        Plotter(results).plot_col_dendrogram(height=0)
+
+
+@pytest.mark.api
+def test_plot_col_dendrogram_default_boxes_align_with_matrix():
+    """
+    Ensures the default column dendrogram spans the matrix width above it, and that the row
+    dendrogram keeps spanning exactly the matrix height.
+    """
+    use_agg_backend()
+    plotter = Plotter(_col_tree_results()).plot_dendrogram().plot_col_dendrogram().plot_matrix()
+    plotter._render()
+
+    matrix_ax = plotter._fig.axes[0]
+    row_tree, col_tree = sorted(
+        (ax for ax in plotter._fig.axes if ax.lines), key=lambda ax: ax.get_position().x0
+    )
+    matrix = matrix_ax.get_position()
+    assert (col_tree.get_position().x0, col_tree.get_position().width) == pytest.approx(
+        (matrix.x0, matrix.width)
+    )
+    assert col_tree.get_position().y0 >= matrix.y1 - 1e-9
+    assert (row_tree.get_position().y0, row_tree.get_position().height) == pytest.approx(
+        (matrix.y0, matrix.height)
+    )
+
+
+@pytest.mark.api
+def test_plot_col_dendrogram_requires_column_linkage(toy_results):
+    """
+    Ensures plot_col_dendrogram() raises when results were not finalized with col_dendrogram=True.
+
+    Args:
+        toy_results (Results): Results fixture without a column linkage.
+
+    Raises:
+        ValueError: If the layout has no column linkage.
+    """
+    with pytest.raises(ValueError):
+        Plotter(toy_results).plot_col_dendrogram()
+
+
+@pytest.mark.api
+@pytest.mark.parametrize("extension", ["png", "svg", "pdf"])
+def test_plot_cut_line_and_col_dendrogram_save_to_common_formats(tmp_path, extension):
+    """
+    Ensures a figure with the cut line, scissors, and column dendrogram saves to raster and
+    vector formats.
+
+    Args:
+        tmp_path (Path): Temporary directory fixture.
+        extension (str): Output file extension.
+    """
+    use_agg_backend()
+    path = tmp_path / f"figure.{extension}"
+    (
+        Plotter(_col_tree_results())
+        .plot_dendrogram()
+        .plot_cut_line()
+        .plot_col_dendrogram()
+        .plot_matrix()
+        .save(path)
+    )
+    assert path.stat().st_size > 0
+
+
+@pytest.mark.api
+def test_plot_col_dendrogram_single_column_has_no_linkage():
+    """
+    Ensures a single-column matrix finalizes without a column linkage, and that plotting its
+    column dendrogram raises.
+
+    Raises:
+        ValueError: If the layout has no column linkage.
+    """
+    labels = list("abcdef")
+    matrix = Matrix(pd.DataFrame({"x": np.arange(6.0)}, index=labels))
+    annotations = Annotations({"t1": labels[:3], "t2": labels[3:]}, matrix)
+    results = (
+        Analysis(matrix, annotations)
+        .cluster(linkage_threshold=0.5)
+        .enrich()
+        .finalize(col_cluster=True, col_dendrogram=True)
+        .results
+    )
+
+    layout = results.cluster_layout()
+    assert layout.col_linkage is None
+    assert layout.col_order.tolist() == [0]
+    with pytest.raises(ValueError):
+        Plotter(results).plot_col_dendrogram()
+
+
+def _col_bar_axes(plotter, n_cols):
+    """
+    Returns the column label bar axes of a rendered Plotter, lowest first.
+
+    Args:
+        plotter (Plotter): Plotter whose figure has been rendered.
+        n_cols (int): Number of matrix columns (one patch per column in a bar).
+
+    Returns:
+        list[plt.Axes]: Axes holding one rectangle per column, ordered bottom to top.
+    """
+    bars = [ax for ax in plotter._fig.axes if len(ax.patches) == n_cols]
+    return sorted(bars, key=lambda ax: ax.get_position().y0)
+
+
+@pytest.mark.api
+@pytest.mark.parametrize("mode", ["categorical", "continuous"])
+def test_plot_col_label_bar_colors_follow_displayed_column_order(mode):
+    """
+    Ensures each column's cell has the color of its own value in the displayed (clustered)
+    column order, with missing values in the missing color.
+
+    Args:
+        mode (str): Bar mode under test.
+    """
+    use_agg_backend()
+    results = _col_tree_results(n_cols=6)
+    col_order = results.cluster_layout().col_order
+    labels = list(results.matrix.df.columns)
+    missing = labels[2]
+    if mode == "categorical":
+        values = {label: ("hi" if i % 2 else "lo") for i, label in enumerate(labels)}
+        kwargs = {"colors": {"hi": "#ff0000", "lo": "#0000ff"}}
+        expected = {
+            label: to_rgba({"hi": "#ff0000", "lo": "#0000ff"}[values[label]]) for label in values
+        }
+    else:
+        values = {label: float(i) for i, label in enumerate(labels)}
+        kwargs = {"mode": "continuous", "cmap": "viridis", "vmin": 0.0, "vmax": 5.0}
+        cmap = plt.get_cmap("viridis")
+        expected = {label: cmap(values[label] / 5.0) for label in values}
+    del values[missing]
+    expected[missing] = to_rgba("#eeeeee")
+
+    plotter = Plotter(results).plot_col_label_bar(values, **kwargs).plot_matrix()
+    plotter._render()
+
+    (bar,) = _col_bar_axes(plotter, 6)
+    cells = sorted(bar.patches, key=lambda patch: patch.get_x())
+    assert [patch.get_facecolor() for patch in cells] == [
+        pytest.approx(expected[labels[i]]) for i in col_order
+    ]
+
+
+@pytest.mark.api
+def test_plot_col_label_bars_stack_above_matrix_below_the_column_dendrogram():
+    """
+    Ensures column bars span the matrix columns, stack upward in declaration order starting at the
+    matrix top, and that the column dendrogram sits above them.
+    """
+    use_agg_backend()
+    results = _col_tree_results(n_cols=6)
+    labels = list(results.matrix.df.columns)
+    colors = {"a": "red", "b": "blue"}
+    values = {label: "a" for label in labels}
+    plotter = (
+        Plotter(results)
+        .plot_col_dendrogram()
+        .plot_col_label_bar(values, name="first", colors=colors, height=0.02, title="Group")
+        .plot_col_label_bar(values, name="second", colors=colors, height=0.03)
+        .plot_bar_labels()
+        .plot_matrix()
+    )
+    plotter._render()
+
+    matrix = plotter._fig.axes[0].get_position()
+    first, second = (ax.get_position() for ax in _col_bar_axes(plotter, 6))
+    tree = next(ax for ax in plotter._fig.axes if ax.lines).get_position()
+    for box in (first, second, tree):
+        assert (box.x0, box.width) == pytest.approx((matrix.x0, matrix.width))
+    assert first.y0 == pytest.approx(matrix.y1)
+    assert (first.height, second.height) == pytest.approx((0.02, 0.03))
+    assert second.y0 == pytest.approx(first.y1)
+    assert tree.y0 == pytest.approx(second.y1)
+    assert "Group" in extract_figure_text(plotter._fig)
+
+
+@pytest.mark.api
+@pytest.mark.parametrize(
+    "kwargs, x, direction, alignment",
+    [
+        ({}, 1.0, 1, "left"),
+        ({"title_position": "right"}, 1.0, 1, "left"),
+        ({"title_position": "left"}, 0.0, -1, "right"),
+    ],
+)
+def test_plot_col_label_bar_title_sits_on_the_requested_side(kwargs, x, direction, alignment):
+    """
+    Ensures the strip title is anchored at the right edge of the strip by default and at the left
+    edge on request, offset and aligned away from the strip.
+
+    Args:
+        kwargs (dict): Title position keyword arguments.
+        x (float): Expected anchor x-position in strip axes fraction.
+        direction (int): Expected sign of the horizontal offset (points).
+        alignment (str): Expected horizontal alignment of the title.
+    """
+    use_agg_backend()
+    results = _col_tree_results(n_cols=6)
+    values = {label: "a" for label in results.matrix.df.columns}
+    plotter = (
+        Plotter(results)
+        .plot_col_label_bar(values, colors={"a": "red"}, title="Group", **kwargs)
+        .plot_bar_labels()
+        .plot_matrix()
+    )
+    plotter._render()
+
+    (bar,) = _col_bar_axes(plotter, 6)
+    (title,) = bar.texts
+    assert title.get_text() == "Group"
+    assert title.xy == (x, 0.5)
+    assert title.xyann[0] * direction > 0
+    assert title.get_horizontalalignment() == alignment
+
+
+@pytest.mark.api
+def test_plot_col_label_bar_titles_follow_plot_bar_labels():
+    """
+    Ensures column bar titles appear only when plot_bar_labels() is declared (as for row bars),
+    and take its font size, color, and offset.
+    """
+    use_agg_backend()
+    results = _col_tree_results(n_cols=6)
+    values = {label: "a" for label in results.matrix.df.columns}
+
+    def render(*layers):
+        plotter = Plotter(results).plot_col_label_bar(values, colors={"a": "red"}, title="Group")
+        for layer in layers:
+            layer(plotter)
+        plotter.plot_matrix()._render()
+        (bar,) = _col_bar_axes(plotter, 6)
+        return list(bar.texts)
+
+    assert render() == []
+    (title,) = render(lambda p: p.plot_bar_labels(fontsize=13, color="green", pad=5))
+    assert (title.get_fontsize(), title.get_color(), title.xyann[0]) == (13, "green", 5)
+
+
+@pytest.mark.api
+def test_plot_col_label_bar_disabled_draws_nothing_and_does_not_reserve_space():
+    """
+    Ensures a disabled column bar is not drawn, takes no space, and does not clash by name.
+    """
+    use_agg_backend()
+    results = _col_tree_results(n_cols=6)
+    values = {label: "a" for label in results.matrix.df.columns}
+    plotter = (
+        Plotter(results)
+        .plot_col_label_bar(values, name="x", colors={"a": "red"}, enabled=False)
+        .plot_col_label_bar(values, name="x", colors={"a": "red"})
+        .plot_col_dendrogram()
+        .plot_matrix()
+    )
+    plotter._render()
+
+    matrix = plotter._fig.axes[0].get_position()
+    (bar,) = _col_bar_axes(plotter, 6)
+    tree = next(ax for ax in plotter._fig.axes if ax.lines).get_position()
+    assert bar.get_position().y0 == pytest.approx(matrix.y1)
+    assert tree.y0 == pytest.approx(bar.get_position().y1)
+
+
+@pytest.mark.api
+def test_add_label_legend_supports_column_label_bars():
+    """
+    Ensures a legend can explain a column label bar, and that a name shared with a row bar is
+    rejected as ambiguous.
+
+    Raises:
+        ValueError: If a legend name matches both a row and a column bar.
+    """
+    use_agg_backend()
+    results = _col_tree_results(n_cols=6)
+    labels = list(results.matrix.df.columns)
+    values = {label: ("hi" if i % 2 else "lo") for i, label in enumerate(labels)}
+    colors = {"hi": "#ff0000", "lo": "#0000ff"}
+
+    plotter = (
+        Plotter(results)
+        .plot_col_label_bar(values, name="level", colors=colors)
+        .add_label_legend(name="level", title="Level")
+        .plot_label_legends()
+        .plot_matrix()
+    )
+    plotter._render()
+    assert {"Level", "hi", "lo"} <= set(extract_figure_text(plotter._fig, strip=True))
+
+    row_values = {label: "hi" for label in results.matrix.df.index}
+    clash = (
+        Plotter(results)
+        .plot_col_label_bar(values, name="level", colors=colors)
+        .plot_label_bar(row_values, name="level", colors=colors)
+        .add_label_legend(name="level")
+        .plot_label_legends()
+        .plot_matrix()
+    )
+    with pytest.raises(ValueError):
+        clash._render()
+
+
+@pytest.mark.api
+def test_plot_col_label_bar_rejects_invalid_arguments(toy_results):
+    """
+    Ensures plot_col_label_bar() rejects a repeated name, a non-positive height, non-dict values,
+    and (when rendered) categorical mode without colors.
+
+    Args:
+        toy_results (Results): Results fixture with clusters and layout.
+
+    Raises:
+        ValueError: If the name repeats or the height is not positive.
+        TypeError: If values are not a mapping, or categorical mode has no colors.
+    """
+    use_agg_backend()
+    colors = {"a": "red"}
+    with pytest.raises(ValueError):
+        Plotter(toy_results).plot_col_label_bar({}, colors=colors).plot_col_label_bar(
+            {}, colors=colors
+        )
+    with pytest.raises(ValueError):
+        Plotter(toy_results).plot_col_label_bar({}, colors=colors, height=0)
+    with pytest.raises(ValueError):
+        Plotter(toy_results).plot_col_label_bar({}, colors=colors, title_position="above")
+    with pytest.raises(TypeError):
+        Plotter(toy_results).plot_col_label_bar(123)
+    with pytest.raises(TypeError):
+        plotter = Plotter(toy_results).plot_col_label_bar({"f1": "a"}).plot_matrix()
+        plotter._render()

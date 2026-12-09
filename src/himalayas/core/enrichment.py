@@ -64,13 +64,16 @@ def _count_intersection_sorted(a: np.ndarray, b: np.ndarray) -> int:
     return c
 
 
-def _validate_background(matrix: Matrix, background: Optional[Matrix]) -> Tuple[np.ndarray, int]:
+def _validate_background(
+    matrix: Matrix, background_labels: Optional[np.ndarray]
+) -> Tuple[np.ndarray, int]:
     """
-    Validates background matrix and determines universe labels and size.
+    Validates universe coverage and determines universe labels and size.
 
     Args:
         matrix (Matrix): Analysis matrix.
-        background (Optional[Matrix]): Background matrix defining enrichment universe.
+        background_labels (Optional[np.ndarray]): Explicit or inherited universe labels.
+            None uses the analysis matrix labels.
 
     Returns:
         Tuple[np.ndarray, int]: Background labels and universe size N.
@@ -79,9 +82,9 @@ def _validate_background(matrix: Matrix, background: Optional[Matrix]) -> Tuple[
         ValueError: If background matrix does not contain all analysis matrix labels.
     """
     # Resolve universe labels and validate background coverage.
-    bg_labels = background.labels if background is not None else matrix.labels
+    bg_labels = background_labels if background_labels is not None else matrix.labels
     N = int(bg_labels.shape[0])
-    if background is not None:
+    if background_labels is not None:
         if not set(matrix.labels).issubset(set(bg_labels)):
             raise ValueError(
                 "background matrix must contain all labels present in the analysis matrix"
@@ -189,8 +192,9 @@ def run_cluster_hypergeom(
     background: Optional[Matrix] = None,
 ) -> Results:
     """
-    Performs cluster-by-term enrichment using the hypergeometric test. If `background` is provided,
-    it defines the enrichment universe (N). Otherwise, the universe defaults to the analysis matrix.
+    Performs cluster-by-term enrichment using the hypergeometric test. An explicit `background`
+    overrides the inherited universe of a Results-created subset. Without either, the universe
+    defaults to the analysis matrix.
 
     Args:
         matrix (Matrix): Analysis matrix.
@@ -202,7 +206,12 @@ def run_cluster_hypergeom(
             that pair to be tested and included in the results. Pairs with k below this
             threshold are excluded. Defaults to 1. (Separate from `Annotations`'
             `min_term_size`.)
-        background (Optional[Matrix]): Background matrix defining enrichment universe. Defaults to None.
+        background (Optional[Matrix]): Background matrix defining enrichment universe. Annotation
+            size limits are applied to source term memberships in this universe; terms excluded
+            locally may qualify globally. Supplying the analysis matrix preserves its size
+            filtering for a local analysis. None inherits the background of a Results-created
+            subset when available, otherwise uses the current matrix. Pass the analysis matrix
+            explicitly to select a local universe. Defaults to None.
 
     Returns:
         Results: Enrichment results with the following columns: cluster, term, k, K, n, N, pval
@@ -211,13 +220,14 @@ def run_cluster_hypergeom(
         ValueError: If background matrix does not contain all analysis matrix labels.
     """
     result_columns = ["cluster", "term", "k", "K", "n", "N", "pval"]
-    # Validate background and get universe labels and size.
-    bg_labels, N = _validate_background(matrix, background)
+    # Resolve once so counts and annotation filtering use the same effective universe.
+    background_labels = background.labels if background is not None else matrix._background_labels
+    bg_labels, N = _validate_background(matrix, background_labels)
     label_to_idx = _encode_label_indices(bg_labels)
     term_to_labels = (
         annotations.term_to_labels
-        if background is None
-        else annotations.labels_for_universe(bg_labels.tolist())
+        if background_labels is None
+        else annotations.labels_for_universe(bg_labels.tolist(), filter_sizes=True)
     )
     term_items = _encode_terms(term_to_labels, label_to_idx, min_overlap=min_overlap)
     # Early exit if no terms pass filtering.
@@ -226,6 +236,8 @@ def run_cluster_hypergeom(
             pd.DataFrame(columns=result_columns),
             matrix=matrix,
             clusters=clusters,
+            background_labels=bg_labels,
+            annotation_terms=term_to_labels,
         )
 
     # Encode clusters as index arrays.
@@ -281,4 +293,6 @@ def run_cluster_hypergeom(
         df,
         matrix=matrix,
         clusters=clusters,
+        background_labels=bg_labels,
+        annotation_terms=term_to_labels,
     )
