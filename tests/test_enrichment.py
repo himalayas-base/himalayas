@@ -439,6 +439,8 @@ def test_zoom_universe_snapshot_does_not_retain_parent_results(zoom_inputs):
     Ensures a zoom matrix retains labels without retaining a parent Results chain.
     """
     matrix, annotations, background = zoom_inputs
+    # The mutation below needs an owned array; pandas may expose a read-only view.
+    background.labels = background.labels.copy()
     parent = (
         Analysis(matrix, annotations)
         .cluster(linkage_threshold=3.0)
